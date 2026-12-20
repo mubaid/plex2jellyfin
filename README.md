@@ -9,6 +9,8 @@ Migrate your Plex setup to Jellyfin over the HTTP APIs of both servers:
   from a Plex account to a Jellyfin user.
 - **Resume positions** - copies partially watched items so they appear in
   Jellyfin's *Continue Watching* at the same minute/second as in Plex.
+- **Scan schedule** - sets Jellyfin's library scan interval to Plex's own
+  (`ScheduledLibraryUpdateInterval`), or to a value you choose.
 
 One Python file, standard library only. No database surgery, no downtime.
 
@@ -20,6 +22,7 @@ Jellyfin 10.11.0 at http://localhost:8096 | Plex at http://localhost:32400
   + create 'TV Shows' (tvshows) with 1 path(s): /media/tv
   = 'Music' already exists with all paths
   -> 2 created, 0 path(s) added, 1 unchanged
+  + set scan interval to 2h (Plex, was 12h)
 == Watch state
   Jellyfin user: admin
   Jellyfin media items with a path: 4210
@@ -58,6 +61,9 @@ python3 plex2jellyfin.py --plex-token ABC --jellyfin-api-key XYZ \
 
 # Different Jellyfin user
 python3 plex2jellyfin.py --plex-token ABC --jellyfin-api-key XYZ --jellyfin-user alice
+
+# Force a 6 hour scan interval instead of inheriting Plex's
+python3 plex2jellyfin.py --plex-token ABC --jellyfin-api-key XYZ --scan-interval 6h
 ```
 
 Tokens can also come from `$PLEX_TOKEN` and `$JELLYFIN_API_KEY`.
@@ -73,6 +79,8 @@ Tokens can also come from `$PLEX_TOKEN` and `$JELLYFIN_API_KEY`.
 | `--jellyfin-user` | Jellyfin user that receives the watch state (default `admin`) |
 | `--skip-libraries` | Do not touch Jellyfin libraries |
 | `--skip-watch-state` | Do not copy watch state |
+| `--scan-interval DURATION` | Scan interval to set (`30m`, `2h`, `1d`...). Default: inherit Plex's |
+| `--no-scan-interval` | Leave Jellyfin's scan interval alone |
 | `--watched-threshold PCT` | Treat items at `PCT`% or more as watched |
 | `--match-basename` | Fall back to file-name matching when paths differ |
 | `--path-map FROM=TO` | Translate paths, repeatable |

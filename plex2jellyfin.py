@@ -32,12 +32,17 @@ Examples:
   # Only watch state, no library changes, mark anything >=90% as watched
   python3 plex2jellyfin.py --plex-token ABC --jellyfin-api-key XYZ \\
       --skip-libraries --watched-threshold 90
+
+  # Force a 6 hour library scan interval instead of inheriting Plex's
+  python3 plex2jellyfin.py --plex-token ABC --jellyfin-api-key XYZ \\
+      --scan-interval 6h
 """
 
 import argparse
 import datetime
 import json
 import os
+import re
 import ssl
 import sys
 import urllib.error
@@ -45,7 +50,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 TICKS_PER_MS = 10_000          # Jellyfin stores 100ns ticks; Plex uses ms
 RESUME_TOLERANCE_TICKS = 5 * 10_000_000  # ignore position diffs < 5 seconds
@@ -76,6 +81,23 @@ def iso_utc(epoch):
         return None
     dt = datetime.datetime.fromtimestamp(int(epoch), datetime.timezone.utc)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_duration(value):
+    """'30m', '2h', '1d', '45s' or a bare number (hours) -> seconds."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*", str(value), re.IGNORECASE)
+    if not m:
+        raise SystemExit(f"invalid duration {value!r} (use e.g. 30m, 2h, 1d)")
+    amount, unit = float(m.group(1)), (m.group(2) or "h").lower()
+    return int(amount * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit])
+
+
+def format_duration(seconds):
+    seconds = int(seconds)
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds and seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
 
 
 def http(method, url, headers=None, body=None, timeout=60, insecure=False):
@@ -116,6 +138,11 @@ class PlexClient:
                 "locations": [loc.get("path") for loc in d.findall("Location") if loc.get("path")],
             })
         return out
+
+    def prefs(self):
+        """Server preferences as {id: value} (e.g. ScheduledLibraryUpdateInterval)."""
+        root = self.get_xml("/:/prefs")
+        return {s.get("id"): s.get("value") for s in root.findall("Setting")}
 
     def items(self, section):
         """Leaf media items of a section with their file parts.
@@ -189,6 +216,12 @@ class JellyfinClient:
 
     def users(self):
         return self.request("GET", "/Users") or []
+
+    def scheduled_tasks(self):
+        return self.request("GET", "/ScheduledTasks") or []
+
+    def set_task_triggers(self, task_id, triggers):
+        self.request("POST", f"/ScheduledTasks/{task_id}/Triggers", body=triggers)
 
     def find_user(self, name):
         for u in self.users():
@@ -297,6 +330,45 @@ def sync_libraries(plex, jf, args):
 
     log(f"  -> {created} created, {updated_paths} path(s) added, {unchanged} unchanged"
         + (" (dry run)" if args.dry_run else ""))
+
+    sync_scan_interval(plex, jf, args)
+
+
+def sync_scan_interval(plex, jf, args):
+    """Copy Plex's scheduled library scan interval (or --scan-interval) to Jellyfin."""
+    if args.no_scan_interval:
+        return
+    if args.scan_interval:
+        seconds, origin = parse_duration(args.scan_interval), "--scan-interval"
+    else:
+        try:
+            value = int(plex.prefs().get("ScheduledLibraryUpdateInterval") or 0)
+        except (SystemExit, ValueError):
+            value = 0
+        if value <= 0:
+            log("  scan interval: Plex has none configured, leaving Jellyfin unchanged")
+            return
+        seconds, origin = value, "Plex"
+
+    task = next((t for t in jf.scheduled_tasks() if t.get("Name") == "Scan Media Library"), None)
+    if not task:
+        warn("  ! Jellyfin has no 'Scan Media Library' task, cannot set the interval")
+        return
+    triggers = task.get("Triggers") or []
+    current = next((t.get("IntervalTicks") for t in triggers
+                    if t.get("Type") == "IntervalTrigger"), None)
+    ticks = seconds * 10_000_000
+
+    if current == ticks:
+        log(f"  = scan interval already {format_duration(seconds)} ({origin})")
+        return
+    log(f"  + set scan interval to {format_duration(seconds)} ({origin}, was "
+        f"{format_duration(current / 10_000_000) if current else 'none'})")
+    if not args.dry_run:
+        # keep any non-interval triggers, replace the interval one
+        new_triggers = [t for t in triggers if t.get("Type") != "IntervalTrigger"]
+        new_triggers.append({"Type": "IntervalTrigger", "IntervalTicks": ticks})
+        jf.set_task_triggers(task["Id"], new_triggers)
 
 
 # -------------------------------------------------------------- watch state
@@ -443,6 +515,11 @@ def build_parser():
     opt = p.add_argument_group("Options")
     opt.add_argument("--skip-libraries", action="store_true", help="do not touch Jellyfin libraries")
     opt.add_argument("--skip-watch-state", action="store_true", help="do not copy watch state")
+    opt.add_argument("--scan-interval", metavar="DURATION",
+                     help="library scan interval to set in Jellyfin (e.g. 30m, 2h, 1d). "
+                          "Default: inherit Plex's own setting")
+    opt.add_argument("--no-scan-interval", action="store_true",
+                     help="do not change Jellyfin's library scan interval")
     opt.add_argument("--watched-threshold", type=float, metavar="PCT",
                      help="treat items watched at >= PCT%% progress as watched (e.g. 90)")
     opt.add_argument("--match-basename", action="store_true",
